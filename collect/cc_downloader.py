@@ -1,75 +1,94 @@
 import requests
-from bs4 import BeautifulSoup
+import json
+import gzip
+import io
+import re
+import trafilatura
 from collect.base import BaseCollector
 
-COMPANIES = {
-    "AngloGold":  {"cik": "1097325", "ticker": "AU"},
-    "GoldFields": {"cik": "1121418", "ticker": "GFI"},
-    "Sasol":      {"cik": "1060349", "ticker": "SSL"},
-    "Sibanye":    {"cik": "1638922", "ticker": "SBSW"},
-    "Harmony":    {"cik": "1089113", "ticker": "HMY"},
-}
+ARCHIVE   = "CC-MAIN-2024-10"
+CDX       = f"https://index.commoncrawl.org/{ARCHIVE}-index"
+WARC_ROOT = "https://data.commoncrawl.org/"
 
-FORMS        = {"20-F", "6-K"}
-SUB_API      = "https://data.sec.gov/submissions/CIK{:010d}.json"
-ARCHIVE_ROOT = "https://www.sec.gov/Archives/edgar/data/{}/{}/{}"
-HEADERS      = {"User-Agent": "NhauFinance Research tkchirindo@gmail.com"}
+AF_DOMAINS = [
+    "businessday.ng",     "guardian.ng",          "nairametrics.com",   "thisdaylive.com",
+    "moneyweb.co.za",     "fin24.com",             "businesstech.co.za", "dailymaverick.co.za",
+    "mg.co.za",           "bdlive.co.za",          "iol.co.za",          "businessinsider.co.za",
+    "theafricareport.com","businessdailyafrica.com","standardmedia.co.ke","nation.africa",
+    "herald.co.zw",       "dailynews.co.zw",       "techzim.co.zw",
+    "graphic.com.gh",     "businessghana.com",     "myjoyonline.com",
+]
 
-def _get_filings(cik):
-    r   = requests.get(SUB_API.format(int(cik)), headers=HEADERS, timeout=30)
-    rec = r.json()["filings"]["recent"]
-    return [
-        {
-            "form":    rec["form"][i],
-            "date":    rec["filingDate"][i],
-            "acc":     rec["accessionNumber"][i],
-            "primary": rec["primaryDocument"][i],
-        }
-        for i, form in enumerate(rec["form"]) if form in FORMS
-    ]
+FIN_RE = re.compile(
+    r"\b(central bank|monetary policy|interest rate|inflation|exchange rate"
+    r"|bond market|equity|JSE|NSE|GSE|ZSE|earnings|GDP|fiscal|treasury|yield"
+    r"|MPC|repo rate|banking sector|currency|devaluation|forex|credit rating)\b",
+    re.IGNORECASE,
+)
 
-def _doc_url(cik, acc, primary):
-    return ARCHIVE_ROOT.format(cik, acc.replace("-", ""), primary)
+def _scan_cdx(domain, collector):
+    page = 0
+    while True:
+        collector.sleep()
+        r = requests.get(CDX, params={
+            "url":    f"*.{domain}/*",
+            "output": "json",
+            "fl":     "url,filename,offset,length,status,mime",
+            "filter": ["status:200", "mime:text/html"],
+            "limit":  1000,
+            "page":   page,
+        }, timeout=30)
+        if r.status_code != 200 or not r.text.strip():
+            break
+        lines = [json.loads(l) for l in r.text.strip().splitlines() if l]
+        yield from lines
+        if len(lines) < 1000:
+            break
+        page += 1
 
-def _strip_html(raw):
-    soup = BeautifulSoup(raw, "html.parser")
-    for tag in soup(["script", "style", "header", "footer", "nav"]):
-        tag.decompose()
-    return soup.get_text(" ", strip=True)
+def _fetch_warc(row):
+    start = int(row["offset"])
+    end   = start + int(row["length"]) - 1
+    r = requests.get(
+        WARC_ROOT + row["filename"],
+        headers={"Range": f"bytes={start}-{end}"},
+        timeout=60,
+    )
+    buf = io.BytesIO(r.content)
+    with gzip.open(buf) as gz:
+        raw = gz.read()
+    # WARC format: warc-header CRLFCRLF http-header CRLFCRLF body
+    parts = raw.decode("utf-8", errors="replace").split("\r\n\r\n", 2)
+    return parts[2] if len(parts) == 3 else ""
 
-def run(out_dir="corpus/raw/edgar"):
+def run(out_dir="corpus/raw/cc"):
     collector = BaseCollector(out_dir)
-    for name, cfg in COMPANIES.items():
-        cik = cfg["cik"]
-        print(f"[edgar] {name}")
-        try:
-            filings = _get_filings(cik)
-        except Exception as e:
-            print(f"[edgar] submissions error {name}: {e}")
-            continue
-        for f in filings:
-            url = _doc_url(cik, f["acc"], f["primary"])
+    for domain in AF_DOMAINS:
+        print(f"[cc] {domain}")
+        for row in _scan_cdx(domain, collector):
+            url = row["url"]
             if collector.already_seen(url):
                 continue
-            collector.sleep()
             try:
-                r    = requests.get(url, headers=HEADERS, timeout=120)
-                text = _strip_html(r.text) if "<html" in r.text[:500].lower() else r.text
-                if len(text.split()) < 200:
+                html = _fetch_warc(row)
+                text = trafilatura.extract(
+                    html,
+                    include_comments=False,
+                    include_tables=False,
+                    no_fallback=False,
+                    favor_precision=True,
+                )
+                if not text or len(text.split()) < 80 or not FIN_RE.search(text):
                     continue
                 meta = {
-                    "source":    "edgar",
-                    "company":   name,
-                    "ticker":    cfg["ticker"],
-                    "form":      f["form"],
-                    "date":      f["date"],
-                    "cik":       cik,
-                    "accession": f["acc"],
-                    "url":       url,
+                    "source":  "cc",
+                    "archive": ARCHIVE,
+                    "domain":  domain,
+                    "url":     url,
                 }
                 collector.save(url, text, meta)
             except Exception as e:
-                print(f"[edgar] {f['acc']}: {e}")
+                print(f"[cc] {url}: {e}")
 
 if __name__ == "__main__":
     run()
